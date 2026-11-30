@@ -2820,13 +2820,47 @@ function ativarComConvite() {
 let ULTIMA_BUSCA_NOTAS = { xml: 0, nfse: 0 };
 const NFSE_BUSCA = '(NFS-e OR NFSe OR "nota fiscal de serviço" OR "nota fiscal de serviços" OR "nota fiscal eletrônica de serviço" OR "nota fiscal eletrônica de serviços")';
 
+// Chaves que identificam a mesma NFS-e vinda em e-mails diferentes (nota + lembrete do boleto, por exemplo)
+function chavesNfse(numero, cnpj, codigo, remetente) {
+  const soDig = s => String(s || '').replace(/\D/g, '').replace(/^0+/, '');
+  const k = [];
+  if (codigo && String(codigo).length >= 5) k.push('c|' + String(codigo).toUpperCase());
+  if (numero && cnpj) k.push('n|' + soDig(numero) + '|' + soDig(cnpj));
+  if (numero && remetente) k.push('r|' + soDig(numero) + '|' + String(remetente).toLowerCase());
+  return k;
+}
+
+// Junta NFS-e repetidas que já estão na aba: fica a primeira, completada com valor/CNPJ/data das outras
+function juntarNfseRepetidas(aba) {
+  const n = aba.getLastRow() - 1;
+  if (n < 2) return;
+  const rows = aba.getRange(2, 1, n, CAB_XML.length).getValues();
+  const dono = {}, apagar = [];
+  rows.forEach((r, i) => {
+    if (!/#nfse$/.test(String(r[0]))) return;
+    const ks = chavesNfse(r[3], r[5], r[9], r[11]);
+    const j = ks.map(k => dono[k]).find(x => x !== undefined);
+    if (j === undefined) { ks.forEach(k => dono[k] = i); return; }
+    const a = rows[j];
+    [5, 6, 7, 8, 9].forEach(col => { if (a[col] === '' || a[col] === null) a[col] = r[col]; });
+    if (!/\.pdf$/i.test(a[10]) && /\.pdf$/i.test(r[10])) { a[10] = r[10]; a[15] = r[15]; }
+    if (!a[16] && r[16]) a[16] = r[16]; if (!a[17] && r[17]) a[17] = r[17];
+    aba.getRange(j + 2, 1, 1, CAB_XML.length).setValues([a]);
+    chavesNfse(a[3], a[5], a[9], a[11]).forEach(k => dono[k] = j);
+    apagar.push(i + 2);
+  });
+  apagar.reverse().forEach(l => aba.deleteRow(l));
+}
+
 function buscarNfse(dias) {
   const aba = abaXml();
+  try { juntarNfseRepetidas(aba); } catch (e) { console.warn('Juntar NFS-e: ' + e); }
   const n = aba.getLastRow() - 1;
   const linhas = n > 0 ? aba.getRange(2, 1, n, CAB_XML.length).getValues() : [];
   const ids = new Set(linhas.map(r => String(r[0])));
   const soDig = s => String(s || '').replace(/\D/g, '').replace(/^0+/, '');
-  const jaTem = new Set(linhas.filter(r => /NFS/i.test(r[2]) && r[3]).map(r => soDig(r[3]) + '|' + soDig(r[5])));
+  const jaTem = new Set();
+  linhas.filter(r => /NFS/i.test(r[2]) && r[3]).forEach(r => chavesNfse(r[3], r[5], r[9], r[11]).forEach(k => jaTem.add(k)));
   const eu = minhaConta(), acharNome = nomeDoFornecedor(), inicio = Date.now();
   const q = NFSE_BUSCA + ' newer_than:' + dias + 'd -in:chats -in:sent -from:me';
   const novas = [];
@@ -2841,9 +2875,22 @@ function buscarNfse(dias) {
       const d = lerNfseDoEmail(msg.getSubject(), msg.getPlainBody() || '');
       const pdf = anexos.find(a => (/\.pdf$/i.test(a.getName()) || /pdf/i.test(a.getContentType())) && !/boleto|fatura|cobran/i.test(a.getName()));
       if (!d.numero || !(d.prestador || d.cnpj || d.link || pdf)) { ids.add(id); continue; }   // não é uma nota (ex.: lembrete)
-      const chaveNota = soDig(d.numero) + '|' + soDig(d.cnpj);
-      if (jaTem.has(chaveNota)) { ids.add(id); continue; }
       const de = String(msg.getFrom()), emailDe = (de.match(/[\w.+-]+@[\w-]+(\.[\w-]+)+/) || [''])[0].toLowerCase();
+      const ks = chavesNfse(d.numero, d.cnpj, d.codigo, emailDe);
+      if (ks.some(k => jaTem.has(k))) {             // mesma nota: completa valor/CNPJ que faltavam na linha que já existe
+        const i = linhas.findIndex(r => /#nfse$/.test(String(r[0])) && chavesNfse(r[3], r[5], r[9], r[11]).some(k => ks.indexOf(k) >= 0));
+        if (i >= 0) {
+          const r = linhas[i]; let mudou = false;
+          if (r[7] === '' && d.valor !== null) { r[7] = d.valor; mudou = true; }
+          if (!r[5] && d.cnpj) { r[5] = d.cnpj; mudou = true; }
+          if (!r[6] && d.tomador) { r[6] = d.tomador.slice(0, 120); mudou = true; }
+          if (mudou) aba.getRange(i + 2, 1, 1, CAB_XML.length).setValues([r]);
+        } else {                                     // a outra veio nesta mesma busca
+          const r = novas.find(x => chavesNfse(x[3], x[5], x[9], x[11]).some(k => ks.indexOf(k) >= 0));
+          if (r) { if (r[7] === '' && d.valor !== null) r[7] = d.valor; if (!r[5] && d.cnpj) r[5] = d.cnpj; if (!r[6] && d.tomador) r[6] = d.tomador.slice(0, 120); }
+        }
+        ids.add(id); continue;
+      }
       let arquivo = '', onde = '';
       if (pdf) {
         try { arquivo = pdf.getName(); onde = salvarXmlNoDrive(pdf.copyBlob(), { emissao: d.emissao }, msg.getDate()); }
@@ -2856,7 +2903,7 @@ function buscarNfse(dias) {
                   String(msg.getSubject() || '').slice(0, 150),
                   'https://mail.google.com/mail/?authuser=' + encodeURIComponent(eu) + '#all/' + th.getId(),
                   contaDestino(msg), onde]);
-      ids.add(id); jaTem.add(chaveNota);
+      ids.add(id); ks.forEach(k => jaTem.add(k));
     }
   }
   novas.forEach(r => aba.appendRow(r));
