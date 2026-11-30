@@ -1032,20 +1032,22 @@
     const desc = evento ? x.tipo.replace('Evento: ', '') + (x.numero ? ' da nota nº ' + x.numero : '')
                : x.tipo + (x.numero ? ' nº ' + x.numero : '');
     const hm = s => s ? dataBR(s.slice(0, 10)) + ' ' + s.slice(11, 16) : '';
+    const semXml = /#nfse$/.test(x.id), temPdf = /\.pdf$/i.test(x.arquivo);
     return `
     <article class="card xml ${x.lancado ? 'paid lancada' : cancelada ? 'late' : evento ? 'soon' : 'later'}" data-xml="${esc(x.id)}">
       <div class="main-row">
         <div class="who"><b>${esc(x.emitente || nomeDoRemetente(x.remetente) || x.remetente || x.arquivo)}</b>
-          <span>${esc(desc)} · ${esc(quando)}${x.cnpj ? '<br>CNPJ ' + esc(fmtDoc(x.cnpj)) : ''}</span></div>
+          <span>${esc(desc)} · ${esc(quando)}${x.cnpj ? '<br>CNPJ ' + esc(fmtDoc(x.cnpj)) : ''}${semXml && x.destinatario ? '<br>Para: ' + esc(x.destinatario) : ''}</span></div>
         <div class="amount"><b class="num">${x.valor != null ? brl(x.valor) : ''}</b>
           <span class="badge">${x.lancado ? 'Lançada' : cancelada ? 'Cancelada' : esc(evento ? 'Evento' : x.tipo)}</span></div>
       </div>
       <div class="xml-status">
-        <span class="${x.baixado ? 'sim' : ''}">${x.baixado ? '⬇ Baixado em ' + esc(hm(x.baixado)) : 'Ainda não baixado'}</span>
+        <span class="${x.baixado ? 'sim' : ''}">${x.baixado ? (semXml ? '⬇ Aberta em ' : '⬇ Baixado em ') + esc(hm(x.baixado)) : semXml ? (temPdf ? 'Veio em PDF, sem XML' : 'Veio só com o link da prefeitura') : 'Ainda não baixado'}</span>
         <span class="${x.lancado ? 'sim' : 'nao'}">${x.lancado ? '✓ Lançado na contabilidade em ' + esc(hm(x.lancado)) : 'Falta lançar na contabilidade'}</span>
       </div>
       <div class="actions">
-        <button class="btn" data-xact="baixar">${ICON_DOWN}Baixar XML</button>
+        ${semXml ? (x.drive ? `<button class="btn" data-xact="abrir">${ICON_DOWN}${temPdf ? 'Abrir PDF' : 'Abrir nota'}</button>` : '')
+                 : `<button class="btn" data-xact="baixar">${ICON_DOWN}Baixar XML</button>`}
         ${x.lancado ? `<button class="btn" data-xact="desfazer">Desfazer lançado</button>`
                     : `<button class="btn primary" data-xact="lancar">${ICON_OK}Marcar lançado</button>`}
       </div>
@@ -1062,7 +1064,7 @@
   function renderXml() {
     const topo = `<div class="xml-topo">
         <input type="search" id="xmlBusca" placeholder="Buscar por empresa, número ou CNPJ" value="${esc(xmlBusca)}" aria-label="Buscar notas">
-        <button class="btn" type="button" id="xmlAgora">Buscar XMLs agora</button>
+        <button class="btn" type="button" id="xmlAgora">Buscar notas agora</button>
       </div>
       <div class="seg" id="segXml" role="group" aria-label="Mostrar notas" style="margin-top:10px">
         <button data-xf="" aria-pressed="${!xmlFiltro}">Todas</button>
@@ -1112,6 +1114,11 @@
       const x = (xmls || []).find(i => i.id === xb.closest('.card').dataset.xml);
       if (!x) return;
       if (xb.dataset.xact === 'chave') { await copiar(x.chave); toast('Chave de acesso copiada'); return; }
+      if (xb.dataset.xact === 'abrir') {           // NFS-e sem XML: abre o PDF no Drive ou a nota no portal da prefeitura
+        window.open(x.drive, '_blank', 'noopener');
+        try { xmls = await chamar('marcarXmlBaixado', x.id); renderXml(); } catch (e) {}
+        return;
+      }
       const hmTxt = s => dataBR(s.slice(0, 10)) + ' às ' + s.slice(11, 16);
       if (xb.dataset.xact === 'lancar' || xb.dataset.xact === 'desfazer') {
         const sim = xb.dataset.xact === 'lancar';

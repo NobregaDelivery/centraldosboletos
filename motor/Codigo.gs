@@ -480,7 +480,10 @@ const FUNCOES_API = {
   niboDesconectar:     () => { niboDesconectar(); return estado('Nibo desconectado'); },
   criarChaveIntegracao:(nome) => criarChaveIntegracao(nome),
   revogarChaveIntegracao: (id) => { revogarChaveIntegracao(id); return listarIntegracoes(); },
-  buscarXmlsAgora:     () => { const n = buscarXmlsComTrava(XML_DIAS_INICIO); return { xmls: getXmls(), msg: n > 0 ? n + ' XML(s) novo(s)' : 'Nenhum XML novo' }; }
+  buscarXmlsAgora:     () => { const n = buscarXmlsComTrava(XML_DIAS_INICIO); const u = ULTIMA_BUSCA_NOTAS;
+                               const p = []; if (u.xml) p.push(u.xml + ' XML(s) novo(s)'); if (u.nfse) p.push(u.nfse + ' NFS-e nova(s)');
+                               return { xmls: getXmls(), msg: n > 0 ? p.join(' e ') : 'Nenhuma nota nova' }; },
+  marcarXmlBaixado:    (id) => { marcarXml(id, 17, new Date()); return getXmls(); }
 };
 const DIAS_SESSAO = 180;
 const MAX_TENTATIVAS = 5;
@@ -1606,7 +1609,15 @@ function buscarXmlsComTrava(dias) {
     try { relerXmlsSemDados(); } catch (e) { console.warn(e); }
     try { parcelasDosXmlsAntigos(); } catch (e) { console.warn('Parcelas antigas: ' + e); }
     try { renomearContasDaNota(); } catch (e) { console.warn('Renomear: ' + e); }
-    return buscarXmls(dias);
+    const n = buscarXmls(dias);
+    let nf = 0;
+    try {
+      const props = PropertiesService.getScriptProperties();
+      nf = buscarNfse(props.getProperty('NFSE_INICIO') ? dias : XML_DIAS_INICIO);
+      props.setProperty('NFSE_INICIO', String(Date.now()));
+    } catch (e) { console.warn('NFS-e: ' + e); }
+    ULTIMA_BUSCA_NOTAS = { xml: n, nfse: nf };
+    return n + nf;
   } finally { lock.releaseLock(); }
 }
 
@@ -2800,4 +2811,88 @@ function ativarComConvite() {
   } catch (e) { ui.alert('Não consegui falar com a Central agora. Tente de novo em alguns minutos.\n(' + e.message + ')'); return; }
   if (!resp.ok) { ui.alert('Não deu certo: ' + resp.mensagem); return; }
   ui.alert(resp.dados.mensagem + '\n\nApp: nobregadelivery.github.io/centraldosboletos\nE-mail: ' + email);
+}
+
+// ===================== NFS-e QUE CHEGAM SEM XML =====================
+// Muitas prefeituras e emissores mandam a NFS-e só com o PDF ou só com um link para o portal da prefeitura.
+// Esta busca lê os dados do próprio e-mail (número, data, prestador, valor, código de verificação, link)
+// e guarda o PDF no Drive quando vier. Entra na mesma aba "Notas XML", com o tipo "NFS-e".
+let ULTIMA_BUSCA_NOTAS = { xml: 0, nfse: 0 };
+const NFSE_BUSCA = '(NFS-e OR NFSe OR "nota fiscal de serviço" OR "nota fiscal de serviços" OR "nota fiscal eletrônica de serviço" OR "nota fiscal eletrônica de serviços")';
+
+function buscarNfse(dias) {
+  const aba = abaXml();
+  const n = aba.getLastRow() - 1;
+  const linhas = n > 0 ? aba.getRange(2, 1, n, CAB_XML.length).getValues() : [];
+  const ids = new Set(linhas.map(r => String(r[0])));
+  const soDig = s => String(s || '').replace(/\D/g, '').replace(/^0+/, '');
+  const jaTem = new Set(linhas.filter(r => /NFS/i.test(r[2]) && r[3]).map(r => soDig(r[3]) + '|' + soDig(r[5])));
+  const eu = minhaConta(), acharNome = nomeDoFornecedor(), inicio = Date.now();
+  const q = NFSE_BUSCA + ' newer_than:' + dias + 'd -in:chats -in:sent -from:me';
+  const novas = [];
+  for (const th of GmailApp.search(q, 0, 100)) {
+    if (Date.now() - inicio > 150000) break;
+    for (const msg of th.getMessages()) {
+      const id = msg.getId() + '#nfse';
+      if (ids.has(id)) continue;
+      let anexos = [];
+      try { anexos = msg.getAttachments({ includeInlineImages: false }); } catch (e) {}
+      if (anexos.some(a => /\.xml$/i.test(a.getName()) || /xml/i.test(a.getContentType()))) { ids.add(id); continue; } // a busca de XML já pega
+      const d = lerNfseDoEmail(msg.getSubject(), msg.getPlainBody() || '');
+      const pdf = anexos.find(a => (/\.pdf$/i.test(a.getName()) || /pdf/i.test(a.getContentType())) && !/boleto|fatura|cobran/i.test(a.getName()));
+      if (!d.numero || !(d.prestador || d.cnpj || d.link || pdf)) { ids.add(id); continue; }   // não é uma nota (ex.: lembrete)
+      const chaveNota = soDig(d.numero) + '|' + soDig(d.cnpj);
+      if (jaTem.has(chaveNota)) { ids.add(id); continue; }
+      const de = String(msg.getFrom()), emailDe = (de.match(/[\w.+-]+@[\w-]+(\.[\w-]+)+/) || [''])[0].toLowerCase();
+      let arquivo = '', onde = '';
+      if (pdf) {
+        try { arquivo = pdf.getName(); onde = salvarXmlNoDrive(pdf.copyBlob(), { emissao: d.emissao }, msg.getDate()); }
+        catch (e) { console.warn('Drive NFS-e: ' + e); }
+      }
+      if (!onde && d.link) { arquivo = 'link da prefeitura'; onde = d.link; }
+      const prestador = d.prestador || acharNome(emailDe) || de.replace(/<.*>/, '').replace(/"/g, '').trim() || emailDe;
+      novas.push([id, msg.getDate(), 'NFS-e', d.numero, prestador.slice(0, 120), d.cnpj, d.tomador.slice(0, 120),
+                  d.valor === null ? '' : d.valor, d.emissao || '', d.codigo, arquivo, emailDe,
+                  String(msg.getSubject() || '').slice(0, 150),
+                  'https://mail.google.com/mail/?authuser=' + encodeURIComponent(eu) + '#all/' + th.getId(),
+                  contaDestino(msg), onde]);
+      ids.add(id); jaTem.add(chaveNota);
+    }
+  }
+  novas.forEach(r => aba.appendRow(r));
+  return novas.length;
+}
+
+// Lê os dados de uma NFS-e no texto do e-mail (cada prefeitura escreve de um jeito)
+function lerNfseDoEmail(assunto, corpo) {
+  const t = String(corpo || '').replace(/\r/g, '').replace(/\|/g, ' ').replace(/[ \t]+/g, ' ');
+  const tudo = String(assunto || '') + '\n' + t;
+  const pega = (re, txt) => { const m = (txt || tudo).match(re); return m ? m[1].trim() : ''; };
+  const r = { numero: '', emissao: null, prestador: '', cnpj: '', tomador: '', valor: null, codigo: '', link: '' };
+  r.numero = pega(/N[uú]mero(?:\s+da)?\s+NFS-?e\s*:?\s*\n*\s*(\d{1,15})/i) ||
+             pega(/NFS-?e\s+(?:n[ºo°.]*\s*)?(\d{3,15})\b/i) ||
+             pega(/Servi[çc]os?\s+(?:Eletr[ôo]nica\s+)?(?:de\s+)?n[uú]mero\s+(\d{3,15})/i) ||
+             pega(/Servi[çc]os?\s+N[ºo°]\.?\s*:?\s*(\d{3,15})/i) ||
+             pega(/Eletr[ôo]nica\s+[A-Z]?\/?0*(\d{1,15})\b/) ||
+             pega(/\bN[uú]mero\s*:\s*(\d{1,15})/i);
+  r.numero = r.numero.replace(/^0+(?=\d)/, '');
+  const dt = pega(/Data(?:\s+de)?(?:\s+emiss[aã]o)?\s*:?\s*\n*\s*(\d{2}\/\d{2}\/\d{4})/i) || pega(/(\d{2}\/\d{2}\/\d{4})/);
+  if (dt) { const [dd, mm, aa] = dt.split('/').map(Number); r.emissao = new Date(aa, mm - 1, dd); }
+  r.prestador = pega(/Nome do prestador(?:\/emissor)?\s*:\s*([^\n(]+)/i) ||
+                pega(/prestador[^\n]*\n+\s*NOME\s*\/\s*RAZ[AÃ]O SOCIAL\s*:\s*([^\n]+)/i) ||
+                pega(/Raz[aã]o social\s*:\s*([^\n]+)/i) ||
+                pega(/(?:Prestador|Remetente|Emitente)\s*:\s*\n*\s*([A-ZÀ-Ú0-9][^\n]{3,})/i) ||
+                pega(/emitida por\s+([^(\n]+)/i);
+  const cnpjs = tudo.match(/\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/g) || [];
+  r.cnpj = (pega(/CNPJ do prestador[^:\n]*:\s*([\d./-]{18})/i) || cnpjs[0] || '').replace(/\D/g, '');
+  r.tomador = pega(/Nome do tomador\s*:\s*([^\n(]+)/i) ||
+              pega(/tomador de servi[çc]os:\s*\n+\s*NOME\s*\/\s*RAZ[AÃ]O SOCIAL\s*:\s*([^\n]+)/i) ||
+              pega(/emitida para\s+([^:\n]+)/i) ||
+              pega(/Destinat[aá]rio\s*:\s*\n*\s*([^\n]+)/i);
+  const v = pega(/Valor(?:\s+(?:total|dos servi[çc]os|l[ií]quido|da nota))?\s*(?:\(R\$\))?\s*:?\s*R?\$?\s*([\d.]+,\d{2})/i);
+  if (v) r.valor = Number(v.replace(/\./g, '').replace(',', '.'));
+  r.codigo = pega(/(?:C[oó]digo de verifica[çc][aã]o|Chave de valida[çc][aã]o|Chave de acesso|C[oó]digo de autenticidade)\s*:?\s*([A-Za-z0-9]{5,60})/i);
+  const urls = (t.match(/https?:\/\/[^\s<>"')\]]+/g) || []).filter(u => /nfs|nfe|nota|autentic|prefeitura|gov\.br|fazenda/i.test(u) && !/portal\/?$|www\.nfe\.fazenda\.gov\.br/i.test(u));
+  r.link = urls[0] || '';
+  return r;
 }
