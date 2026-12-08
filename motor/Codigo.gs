@@ -207,7 +207,10 @@ function getContas() {
       pix: String(r[10] || ''), obs: String(r[11] || ''),
       remetente: /^manual-/.test(String(r[9])) ? '' : (emailDe[String(r[0])] || ''),
       conta: String(r[12] || ''),
-      pagoEm: fmt(r[13])
+      pagoEm: fmt(r[13]),
+      pagoVia: (String(r[11] || '').match(/via ([^·]+)\s*$/) || ['', ''])[1].trim() ||
+               (/confirmado pelo Asaas/.test(r[11]) ? 'Asaas' : ''),
+      pagoPelo: (String(r[11] || '').match(/pago pelo (.+?) em \d/) || ['', ''])[1]
     }));
 }
 
@@ -583,7 +586,7 @@ function registrarIntegracao(programa, op, dados, resultado) {
 function atenderIntegracao(req) {
   const programa = String(req.programa || '?').slice(0, 40);
   const op = String(req.op || '');
-  const resumo = ['id', 'fornecedor', 'valor', 'vencimento', 'data'].filter(k => req[k] != null && req[k] !== '')
+  const resumo = ['id', 'fornecedor', 'valor', 'vencimento', 'data', 'formaPagamento', 'pagoPor', 'conta', 'banco'].filter(k => req[k] != null && req[k] !== '')
     .map(k => k + '=' + String(req[k]).slice(0, 40)).join(' ');
   const chaves = lerChavesIntegracao();
   const k = req.chave ? chaves.find(x => iguais(x.hash, sha256(String(req.chave)))) : null;
@@ -686,10 +689,28 @@ function nomesEquivalentes(nome) {
   return lista;
 }
 
+// Por onde foi pago (ex.: "Pix · Nubank"), vindo de qualquer um destes campos
+function viaDoPagamento(req) {
+  const partes = [];
+  ['formaPagamento', 'forma', 'meioPagamento', 'meio', 'pagoPor', 'via', 'contaPagamento', 'conta', 'banco', 'origemPagamento']
+    .forEach(k => { const v = String(req[k] == null ? '' : req[k]).trim().slice(0, 40);
+                    if (v && !partes.some(p => p.toLowerCase() === v.toLowerCase())) partes.push(v); });
+  return partes.slice(0, 3).join(' / ');
+}
+
+// Já existe uma linha paga que é este mesmo pagamento? (mesmo valor e datas/nome batendo)
+function pagamentoRepetido(vals, fornecedor, valor, venc, pago, pular) {
+  const dias = (a, b) => (a instanceof Date && b instanceof Date) ? Math.abs(a - b) / 864e5 : 999;
+  return vals.findIndex((r, i) => i !== pular && r[5] === 'Pago' && typeof r[3] === 'number' && typeof valor === 'number' &&
+    Math.abs(r[3] - valor) < 0.005 &&
+    ((mesmoNome(r[0], fornecedor) && (dias(r[2], venc) <= 10 || dias(r[13], pago) <= 3)) || (dias(r[2], venc) <= 3 && dias(r[13], pago) <= 3)));
+}
+
 function integracaoMarcarPago(req, programa) {
   const { contas, achadas } = integracaoAchar(req, true);
   const quando = dataIso(req.data) || new Date();
-  const nota = 'pago pelo ' + programa + ' em ' + Utilities.formatDate(quando, Session.getScriptTimeZone(), 'dd/MM');
+  const via = viaDoPagamento(req);
+  const nota = 'pago pelo ' + programa + ' em ' + Utilities.formatDate(quando, Session.getScriptTimeZone(), 'dd/MM') + (via ? ' · via ' + via : '');
   if (achadas.length === 1) {
     const x = achadas[0];
     contas.getRange(x.l, 6).setValue('Pago');
@@ -703,6 +724,19 @@ function integracaoMarcarPago(req, programa) {
   if (achadas.length > 1) {
     throw erro('ambiguo', 'Mais de uma conta em aberto combina (' + achadas.slice(0, 5).map(x => x.r[0] + ' ' + x.r[3]).join('; ') +
       '). Envie o "id" (use a operação listar) ou o "vencimento".');
+  }
+  // Já estava pago na Central (marcado no app, pelo extrato ou por outro aviso): não duplica, só anota por onde foi pago
+  {
+    const vals = contas.getLastRow() > 1 ? contas.getRange(2, 1, contas.getLastRow() - 1, CAB_CONTAS.length).getValues() : [];
+    const valorN = req.valor != null && req.valor !== '' ? Number(String(req.valor).replace(',', '.')) : null;
+    const i = req.id ? vals.findIndex(r => String(r[9]) === String(req.id) && r[5] === 'Pago')
+                     : pagamentoRepetido(vals, req.fornecedor, valorN, dataIso(req.vencimento), quando, -1);
+    if (i >= 0) {
+      const r = vals[i];
+      if (via && String(r[11]).indexOf('via ' + via) < 0) contas.getRange(i + 2, 12).setValue((r[11] ? r[11] + ' · ' : '') + 'via ' + via);
+      return { marcado: true, jaEstavaPago: true, id: String(r[9]), fornecedor: r[0], valor: r[3],
+               mensagem: r[0] + ' já estava pago na Central' + (via ? ' (anotado: via ' + via + ')' : '') };
+    }
   }
   if (req.criarSeNaoExistir) {
     const fornecedor = String(req.fornecedor || '').trim().slice(0, 60);
@@ -1082,6 +1116,7 @@ function buscarBoletosSemTrava() {
   try { buscarXmlsDaRodada(); } catch (e) { console.warn('XMLs: ' + e); }
   try { niboSincronizar(); } catch (e) { console.warn('Nibo: ' + e); }
   try { asaasAtualizar(); } catch (e) { console.warn('Asaas: ' + e); }
+  try { juntarPagamentosRepetidos(); } catch (e) { console.warn('Pagos repetidos: ' + e); }
   try { ss.toast(novas.length + ' boleto(s) novo(s) encontrado(s).', 'Boletos', 5); } catch (e) {}
   return novas.length;
 }
@@ -2942,4 +2977,37 @@ function lerNfseDoEmail(assunto, corpo) {
   const urls = (t.match(/https?:\/\/[^\s<>"')\]]+/g) || []).filter(u => /nfs|nfe|nota|autentic|prefeitura|gov\.br|fazenda/i.test(u) && !/portal\/?$|www\.nfe\.fazenda\.gov\.br/i.test(u));
   r.link = urls[0] || '';
   return r;
+}
+
+// Linhas lançadas por integração (integ-) que repetem um pagamento que já estava na Central: junta numa só.
+// Fica a linha original (do boleto); ela ganha a anotação de quem pagou e por onde.
+function juntarPagamentosRepetidos() {
+  if (CONFIG.PLANILHA_PRINCIPAL) return 0;
+  const contas = planilha().getSheetByName(ABA_CONTAS);
+  const n = contas.getLastRow() - 1;
+  if (n < 2) return 0;
+  const vals = contas.getRange(2, 1, n, CAB_CONTAS.length).getValues();
+  const apagar = new Set();
+  // as originais primeiro; entre duas de integração, fica a mais antiga
+  const ordem = vals.map((r, i) => i).filter(i => /^integ-/.test(String(vals[i][9])) && vals[i][5] === 'Pago')
+                    .sort((a, b) => (vals[a][1] || 0) - (vals[b][1] || 0));
+  ordem.forEach(i => {
+    if (apagar.has(i)) return;
+    const r = vals[i];
+    const j = vals.findIndex((o, k) => k !== i && !apagar.has(k) && o[5] === 'Pago' && typeof o[3] === 'number' && typeof r[3] === 'number' &&
+      Math.abs(o[3] - r[3]) < 0.005 && (!/^integ-/.test(String(o[9])) || ordem.indexOf(k) < ordem.indexOf(i)) &&
+      pagamentoRepetido([o], r[0], r[3], r[2], r[13], -1) === 0);
+    if (j < 0) return;
+    const o = vals[j];
+    const nota = String(r[11] || '').replace(/^.*?(pago pelo )/, '$1');
+    if (nota && String(o[11]).indexOf('pago pelo ') < 0) {
+      o[11] = (o[11] ? o[11] + ' · ' : '') + nota;
+      if (String(contas.getRange(j + 2, 10).getValue()) === String(o[9])) contas.getRange(j + 2, 12).setValue(o[11]);
+    }
+    apagar.add(i);
+  });
+  const lista = Array.from(apagar).sort((a, b) => b - a).filter(i => String(contas.getRange(i + 2, 10).getValue()) === String(vals[i][9]));
+  arquivarIds(lista.map(i => String(vals[i][9])));
+  lista.forEach(i => contas.deleteRow(i + 2));
+  return lista.length;
 }

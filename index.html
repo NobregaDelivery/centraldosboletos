@@ -739,7 +739,8 @@
       <button class="main-row" data-act="toggle" aria-expanded="${abertos.has(c.id)}">
         <div class="who"><b>${esc(c.fornecedor)}</b><span>${ehAviso(c)
           ? 'Boleto novo no seu CNPJ · aviso de ' + esc(dataBR(c.recebido))
-          : pago && c.pagoEm ? 'Venceu ' + esc(dataBR(c.vencimento)) + ' · sai do histórico em ' + Math.max(0, 30 + (dias(c.pagoEm) || 0)) + ' dia(s)'
+          : pago && c.pagoEm ? (c.pagoVia || c.pagoPelo ? 'Pago' + (c.pagoVia ? ' via ' + esc(c.pagoVia) : '') + (c.pagoPelo ? ' (' + esc(c.pagoPelo) + ')' : '') + ' · ' : '') +
+              'Venceu ' + esc(dataBR(c.vencimento)) + ' · sai do histórico em ' + Math.max(0, 30 + (dias(c.pagoEm) || 0)) + ' dia(s)'
           : 'Vence ' + esc(dataBR(c.vencimento)) + (c.obs ? ' · ' + esc(c.obs) : '')}</span>${c.aumento && !pago
           ? `<span class="alta">↑ ${c.aumento.pct}% acima da média (${brl(c.aumento.media)})</span>` : ''}</div>
         <div class="amount"><b class="num">${brl(c.valor)}</b><span class="badge">${s.txt}</span></div>
@@ -1426,10 +1427,12 @@ Operações:
 2) Listar contas em aberto (para mostrar ou escolher o id):
    {"acao":"integracao","chave":"<CHAVE>","programa":"${nome}","op":"listar"}
    -> dados: [{"id","fornecedor","vencimento":"AAAA-MM-DD","valor","status"}]
-3) Marcar como pago (chamar no momento em que o usuário marcar pago no ${nome}):
+3) Marcar como pago. Chame SEMPRE que uma conta virar paga no ${nome}, seja marcada à mão ou conciliada pelo extrato bancário:
    {"acao":"integracao","chave":"<CHAVE>","programa":"${nome}","op":"marcarPago",
     "fornecedor":"Nome como está na Central", "valor":1500.00, "vencimento":"2026-11-30", "data":"2026-11-19",
-    "criarSeNaoExistir":true}
+    "formaPagamento":"Pix", "conta":"Nubank", "criarSeNaoExistir":true}
+   - "data" = dia em que foi pago. "formaPagamento" e "conta" = por onde foi pago (aparece no histórico de pagos da Central).
+   - Se a conta já estiver paga na Central, ela não duplica: só anota por onde foi pago.
    - Pode mandar "id" em vez de fornecedor/valor (o id vem da operação listar).
    - Sem id, a Central procura a conta em aberto com nome parecido, valor igual e vencimento até 10 dias de diferença.
    - Se achar mais de uma, responde erro "ambiguo": mande o "id" ou o "vencimento".
