@@ -2496,6 +2496,7 @@ function niboSincronizar(manual) {
   const arquivados = new Set(lerIdsArquivados());
   const tz = Session.getScriptTimeZone();
   let novas = 0, pagasAqui = 0, avisadas = 0, atualizadas = 0;
+  const sumiram = [];
   try {
     (niboLer('NIBO_EMPRESAS') || []).forEach(emp => {
       const abertas = niboListar(emp.id, 'a_pagar', 200);
@@ -2540,7 +2541,28 @@ function niboSincronizar(manual) {
         contas.getRange(i + 2, 6).setValue('Pago');
         contas.getRange(i + 2, 12).setValue((r[11] ? r[11] + ' · ' : '') + 'pago (informado no Nibo em ' + Utilities.formatDate(quando, tz, 'dd/MM') + ')');
         contas.getRange(i + 2, 14).setValue(quando);
+        r[5] = 'Pago';
         pagasAqui++;
+      });
+      // guias em aberto aqui que não estão mais em aberto no Nibo: o escritório substituiu/cancelou, ou foi paga
+      const abertasNibo = new Set(abertas.map(g => 'nibo-' + g.id));
+      const varias = (niboLer('NIBO_EMPRESAS') || []).length > 1;
+      Object.keys(linhaDe).forEach(id => {
+        const i = linhaDe[id], r = vals[i];
+        if (r[5] === 'Pago' || abertasNibo.has(id)) return;
+        if (varias && String(r[12]) !== 'Nibo · ' + emp.nome) return;
+        let res;
+        try { res = niboFerramenta('listar_documentos_recebidos', { empresaId: emp.id, id: Number(id.slice(5)), quantidade: 1 }); }
+        catch (e) { console.warn('Nibo conferir ' + id + ': ' + e); return; }
+        const g = res && Array.isArray(res.items) ? res.items[0] : undefined;
+        if (res && Array.isArray(res.items) && !g) { sumiram.push(i); return; }      // não existe mais no Nibo
+        if (g && g.isPaid) {
+          const quando = niboData(g.paidDate) || new Date();
+          contas.getRange(i + 2, 6).setValue('Pago');
+          contas.getRange(i + 2, 12).setValue((r[11] ? r[11] + ' · ' : '') + 'pago (informado no Nibo em ' + Utilities.formatDate(quando, tz, 'dd/MM') + ')');
+          contas.getRange(i + 2, 14).setValue(quando);
+          r[5] = 'Pago'; pagasAqui++;
+        }
       });
     });
   } catch (e) {
@@ -2550,11 +2572,15 @@ function niboSincronizar(manual) {
     if (manual) throw e;
     return { msg: 'Nibo: ' + e.message };
   }
+  // tira da lista as guias que o escritório apagou ou trocou por outra no Nibo (antes de reordenar)
+  const tirar = sumiram.sort((a, b) => b - a).filter(i => String(contas.getRange(i + 2, 10).getValue()) === String(vals[i][9]));
+  if (tirar.length) { arquivarIds(tirar.map(i => String(vals[i][9]))); tirar.forEach(i => contas.deleteRow(i + 2)); }
   if (novas) { const t = contas.getLastRow() - 1; if (t > 1) contas.getRange(2, 1, t, CAB_CONTAS.length).sort({ column: 3, ascending: true }); }
   const partes = [];
   if (novas) partes.push(novas + ' guia(s) nova(s)');
   if (atualizadas) partes.push(atualizadas + ' atualizada(s)');
   if (pagasAqui) partes.push(pagasAqui + ' paga(s) no Nibo');
+  if (tirar.length) partes.push(tirar.length + ' removida(s) do Nibo pelo escritório');
   if (avisadas) partes.push(avisadas + ' informada(s) como paga(s) ao contador');
   const msg = partes.length ? partes.join(', ') : 'nenhuma guia nova do Nibo';
   niboInfo({ ultima: Utilities.formatDate(new Date(), tz, 'dd/MM HH:mm'), resumo: msg, erro: '' });
